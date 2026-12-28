@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """NW Dealer · Reels 'Mi año en marcha nórdica' a partir de Strava.
 Uso:  python3 nwd_reel.py --datos pagina1.json pagina2.json ... --config config.json --video circulo|recorrido|globo|carreras|actividad [--fotogramas]
---datos: respuestas de list_activities (include_polyline=true), tal cual.
+--datos: respuestas de list_activities (include_polyline=true), tal cual, y/o tracks manuales
+         .gpx .tcx .fit (también .gz) o un .zip con ellos.
 config.json: {"nombre":"", "foto":null, "codigo":"", "unidades":"km", "anio":2026,
   "carreras":[{"fecha":"2026-04-26","nombre":"Campeonato de Cataluña","principal":true,"etiqueta":"Copa de España"}]}
 Selección (opcional): "titulo":"", "desde":"AAAA-MM-DD", "hasta":"AAAA-MM-DD", "dias":["AAAA-MM-DD"], "ids":["id de Strava"].
+Tracks manuales (opcional): "zona":"Europe/Madrid", "fechas_archivo":{"ruta.gpx":"AAAA-MM-DD"} si no llevan fecha.
 """
-import argparse,base64,io,json,math,os,subprocess,sys,wave
+import argparse,base64,datetime,gzip,io,json,math,os,subprocess,sys,wave,zipfile
+import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 import numpy as np,cv2,cairocffi as cairo
 from PIL import Image,ImageDraw,ImageFont
 
@@ -38,13 +42,118 @@ def decode(s):
         lat+=d[0]; lng+=d[1]; out.append((lat/1e5,lng/1e5))
     return np.array(out)
 
+# ------------------------------------------------------------------ tracks manuales
+def _tag(e): return e.tag.rsplit('}',1)[-1]
+def _iso(x):
+    if not x: return None
+    d=datetime.datetime.fromisoformat(x.strip().replace('Z','+00:00'))
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+def parse_track(name,raw):
+    """Devuelve (nombre, [segmentos de (lat, lon, ele, datetime)]) de un GPX, TCX o FIT."""
+    ext=name.lower().rsplit('.',1)[-1]; title=''; segs=[]
+    if ext=='fit':
+        try: import fitdecode
+        except ImportError: sys.exit("Para leer archivos FIT instala fitdecode: pip install fitdecode")
+        seg=[]; k=180/2**31
+        with fitdecode.FitReader(io.BytesIO(raw)) as fr:
+            for m in fr:
+                if not isinstance(m,fitdecode.FitDataMessage) or m.name!='record': continue
+                g=lambda f: m.get_value(f,fallback=None)
+                la,lo=g('position_lat'),g('position_long')
+                if la is None or lo is None: continue
+                e=g('enhanced_altitude'); e=g('altitude') if e is None else e
+                seg.append((la*k,lo*k,e,g('timestamp')))
+        return title,[seg]
+    root=ET.fromstring(raw.lstrip())
+    child=lambda p,n: next((c.text for c in p.iter() if _tag(c)==n and c.text),None)
+    for e in root.iter():
+        t=_tag(e)
+        if t in ('trk','rte') and not title: title=next((c.text for c in e if _tag(c)=='name' and c.text),'')
+        if t in ('trkseg','rte','Track'):
+            seg=[]
+            for p in e:
+                if _tag(p) in ('trkpt','rtept'):
+                    la,lo,el=p.get('lat'),p.get('lon'),child(p,'ele')
+                elif _tag(p)=='Trackpoint':
+                    la,lo,el=child(p,'LatitudeDegrees'),child(p,'LongitudeDegrees'),child(p,'AltitudeMeters')
+                else: continue
+                if la is None or lo is None: continue
+                tm=child(p,'time') or child(p,'Time')
+                seg.append((float(la),float(lo),None if el is None else float(el),_iso(tm)))
+            if seg: segs.append(seg)
+    return title,segs
+
+def track_activity(name,raw,cfg):
+    title,segs=parse_track(name,raw); segs=[x for x in segs if len(x)>1]
+    if not segs: print("AVISO: sin recorrido en",name); return None
+    dist=moving=gain=0.0; base=None; times=[p[3] for s in segs for p in s if p[3]]
+    for seg in segs:
+        P=np.radians([[p[0],p[1]] for p in seg]); d=np.diff(P,axis=0)
+        h=np.sin(d[:,0]/2)**2+np.cos(P[:-1,0])*np.cos(P[1:,0])*np.sin(d[:,1]/2)**2
+        step=2*6371008.8*np.arcsin(np.sqrt(h)); dist+=step.sum()
+        T=[p[3] for p in seg]
+        if all(T):
+            cum=np.r_[0,np.cumsum(step)]; j=0
+            for i in range(1,len(T)):          # en movimiento: ventanas de 10 s a más de 0,5 m/s
+                dt=(T[i]-T[j]).total_seconds()
+                if dt>=10 or i==len(T)-1:
+                    if dt>0 and (cum[i]-cum[j])/dt>0.5: moving+=dt
+                    j=i
+        for p in seg:                          # desnivel con umbral de 3 m contra el ruido
+            if p[2] is None: continue
+            if base is None or p[2]<base: base=p[2]
+            elif p[2]-base>=3: gain+=p[2]-base; base=p[2]
+        base=None
+    stem=os.path.splitext(os.path.basename(name))[0]
+    forced=(cfg.get('fechas_archivo') or {}).get(os.path.basename(name))
+    if times:
+        local=min(times).astimezone(ZoneInfo(cfg.get('zona') or 'Europe/Madrid'))
+        start=local.strftime('%Y-%m-%dT%H:%M:%S'); elapsed=(max(times)-min(times)).total_seconds()
+    else: start=None; elapsed=0
+    if forced: start=forced+(start[10:] if start else 'T00:00:00')
+    if not start: sys.exit(f'El archivo {os.path.basename(name)} no tiene fecha. Añade en config.json "fechas_archivo": {{"{os.path.basename(name)}":"AAAA-MM-DD"}}')
+    ll=[]
+    for seg in segs:
+        p=np.array([[q[0],q[1]] for q in seg])
+        if len(p)>600: p=p[np.linspace(0,len(p)-1,600).round().astype(int)]
+        ll.append(p)
+    return dict(id='manual:'+os.path.basename(name),name=title or stem,start_local=start,manual=True,ll=ll,
+                summary=dict(distance=float(dist),moving_time=moving or elapsed,elapsed_time=elapsed,elevation_gain=gain))
+
+TRACKS=('.gpx','.tcx','.fit')
+def read_inputs(files,cfg):
+    """Respuestas de Strava (.json), tracks sueltos (.gpx .tcx .fit, también .gz) o un .zip con ellos."""
+    strava=[]; manual=[]
+    def one(name,raw):
+        n=name.lower()
+        if n.endswith('.gz'): raw=gzip.decompress(raw); name=name[:-3]; n=n[:-3]
+        if n.endswith(TRACKS):
+            a=track_activity(name,raw,cfg)
+            if a: manual.append(a)
+        else:                                   # respuesta de Strava, tenga la extensión que tenga
+            try: d=json.loads(raw); strava.extend(d['activities'] if isinstance(d,dict) else d)
+            except (ValueError,KeyError): print("AVISO: formato no admitido:",name)
+    for f in files:
+        if f.lower().endswith('.zip'):
+            with zipfile.ZipFile(f) as z:
+                for n in z.namelist():
+                    low=n.lower()[:-3] if n.lower().endswith('.gz') else n.lower()
+                    if low.endswith(TRACKS) and '__MACOSX' not in n: one(n,z.read(n))
+        else: one(f,open(f,'rb').read())
+    # un track que ya viene de Strava no se cuenta dos veces
+    T=lambda a: datetime.datetime.fromisoformat(a['start_local'][:19])
+    for m in manual:
+        if not any(abs((T(m)-T(a)).total_seconds())<300 for a in strava): strava.append(m)
+    return strava
+
 def load(files,cfg):
     seen={}
-    for f in files:
-        d=json.load(open(f))
-        for a in (d['activities'] if isinstance(d,dict) else d):
+    if True:
+        for a in read_inputs(files,cfg):
             day=a['start_local'][:10]; ids=[str(x) for x in cfg.get('ids') or []]; dias=cfg.get('dias') or []
-            if ids or dias:
+            if a.get('manual') and ids: ok=True
+            elif ids or dias:
                 ok=str(a['id']) in ids or day in dias
             elif cfg.get('desde') or cfg.get('hasta'):
                 ok=(cfg.get('desde') or '0000')<=day<=(cfg.get('hasta') or '9999')
@@ -59,7 +168,7 @@ def load(files,cfg):
     for a in A:
         s=a['summary']; day=a['start_local'][:10]
         v=np.array([s.get('distance') or 0,s.get('moving_time') or 0,s.get('elevation_gain') or 0,1.])
-        ll=[]
+        ll=a.get('ll') or []
         if a.get('reduced_polyline'):
             p=decode(a['reduced_polyline'])
             if len(p)>2 and np.ptp(p,axis=0).max()>1e-4: ll=[p]
